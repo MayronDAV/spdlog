@@ -4,20 +4,18 @@
 #pragma once
 
 #ifndef SPDLOG_HEADER_ONLY
-    #include <spdlog/details/file_helper.h>
+#include <spdlog/details/file_helper.h>
 #endif
 
 #include <spdlog/common.h>
 #include <spdlog/details/os.h>
 
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <string>
-#include <thread>
 #include <tuple>
 
-namespace spdlog {
+SPDLOG_NAMESPACE_BEGIN
 namespace details {
 
 SPDLOG_INLINE file_helper::file_helper(const file_event_handlers &event_handlers)
@@ -50,6 +48,12 @@ SPDLOG_INLINE void file_helper::open(const filename_t &fname, bool truncate) {
             std::fclose(tmp);
         }
         if (!os::fopen_s(&fd_, fname, mode)) {
+            if (custom_buffer_size_ > 0) {
+                custom_buf_.resize(custom_buffer_size_);
+                if (std::setvbuf(fd_, custom_buf_.data(), _IOFBF, custom_buffer_size_) != 0) {
+                    throw_spdlog_ex("Failed to setvbuf on file " + os::filename_to_str(filename_), errno);
+                }
+            }
             if (event_handlers_.after_open) {
                 event_handlers_.after_open(filename_, fd_);
             }
@@ -90,6 +94,8 @@ SPDLOG_INLINE void file_helper::close() {
 
         std::fclose(fd_);
         fd_ = nullptr;
+        custom_buf_.clear();
+        custom_buf_.shrink_to_fit();
 
         if (event_handlers_.after_close) {
             event_handlers_.after_close(filename_);
@@ -97,11 +103,30 @@ SPDLOG_INLINE void file_helper::close() {
     }
 }
 
+SPDLOG_INLINE void file_helper::set_buffer_size(size_t buffer_size) {
+    // Reopen to configure setvbuf before I/O while preserving pending output.
+    if (custom_buffer_size_ == buffer_size) {
+        return;
+    }
+    if (fd_ != nullptr) {
+        flush();
+    }
+    custom_buffer_size_ = buffer_size;
+    if (fd_ != nullptr) {
+        reopen(false);
+    }
+}
+
+SPDLOG_INLINE size_t file_helper::buffer_size() const {
+    return custom_buffer_size_;
+}
+
 SPDLOG_INLINE void file_helper::write(const memory_buf_t &buf) {
     if (fd_ == nullptr) return;
     size_t msg_size = buf.size();
     auto data = buf.data();
-    if (std::fwrite(data, 1, msg_size, fd_) != msg_size) {
+
+    if (!details::os::fwrite_bytes(data, msg_size, fd_)) {
         throw_spdlog_ex("Failed writing to file " + os::filename_to_str(filename_), errno);
     }
 }
@@ -149,4 +174,4 @@ SPDLOG_INLINE std::tuple<filename_t, filename_t> file_helper::split_by_extension
 }
 
 }  // namespace details
-}  // namespace spdlog
+SPDLOG_NAMESPACE_END

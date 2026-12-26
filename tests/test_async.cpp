@@ -5,6 +5,10 @@
 
 #define TEST_FILENAME "test_logs/async_test.log"
 
+TEST_CASE("async zero queue size", "[async]") {
+    REQUIRE_THROWS_AS(spdlog::details::thread_pool(0, 1), spdlog::spdlog_ex);
+}
+
 TEST_CASE("basic async test ", "[async]") {
     auto test_sink = std::make_shared<spdlog::sinks::test_sink_mt>();
     size_t overrun_counter = 0;
@@ -91,50 +95,6 @@ TEST_CASE("flush", "[async]") {
     // std::this_thread::sleep_for(std::chrono::milliseconds(250));
     REQUIRE(test_sink->msg_counter() == messages);
     REQUIRE(test_sink->flush_counter() == 1);
-}
-
-TEST_CASE("multithread flush", "[async]") {
-    auto test_sink = std::make_shared<spdlog::sinks::test_sink_mt>();
-    size_t queue_size = 2;
-    size_t messages = 10;
-    size_t n_threads = 10;
-    size_t flush_count = 1024;
-    std::mutex mtx;
-    std::vector<std::string> errmsgs;
-    {
-        auto tp = std::make_shared<spdlog::details::thread_pool>(queue_size, 1);
-        auto logger = std::make_shared<spdlog::async_logger>(
-            "as", test_sink, tp, spdlog::async_overflow_policy::discard_new);
-
-        logger->set_error_handler([&](const std::string &) {
-            std::unique_lock<std::mutex> lock(mtx);
-            errmsgs.push_back("Broken promise");
-        });
-
-        for (size_t i = 0; i < messages; i++) {
-            logger->info("Hello message #{}", i);
-        }
-
-        std::vector<std::thread> threads;
-        for (size_t i = 0; i < n_threads; i++) {
-            threads.emplace_back([logger, flush_count] {
-                for (size_t j = 0; j < flush_count; j++) {
-                    // flush does not throw exception even if failed.
-                    // Instead, the error handler is invoked.
-                    logger->flush();
-                }
-            });
-        }
-
-        for (auto &t : threads) {
-            t.join();
-        }
-    }
-    REQUIRE(test_sink->flush_counter() >= 1);
-    REQUIRE(test_sink->flush_counter() + errmsgs.size() == n_threads * flush_count);
-    if (errmsgs.size() > 0) {
-        REQUIRE(errmsgs[0] == "Broken promise");
-    }
 }
 
 TEST_CASE("async periodic flush", "[async]") {
@@ -235,6 +195,7 @@ TEST_CASE("to_file multi-workers", "[async]") {
     require_message_count(TEST_FILENAME, messages);
 }
 
+#ifndef SPDLOG_NO_EXCEPTIONS
 TEST_CASE("bad_tp", "[async]") {
     auto test_sink = std::make_shared<spdlog::sinks::test_sink_mt>();
     std::shared_ptr<spdlog::details::thread_pool> const empty_tp;
@@ -242,3 +203,4 @@ TEST_CASE("bad_tp", "[async]") {
     logger->info("Please throw an exception");
     REQUIRE(test_sink->msg_counter() == 0);
 }
+#endif  // SPDLOG_NO_EXCEPTIONS

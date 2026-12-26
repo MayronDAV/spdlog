@@ -4,13 +4,17 @@
 #pragma once
 
 #ifndef SPDLOG_HEADER_ONLY
-    #include <spdlog/pattern_formatter.h>
+#include <spdlog/pattern_formatter.h>
 #endif
 
 #include <spdlog/details/fmt_helper.h>
 #include <spdlog/details/log_msg.h>
 #include <spdlog/details/os.h>
+
+#ifndef SPDLOG_NO_TLS
 #include <spdlog/mdc.h>
+#endif
+
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/formatter.h>
 
@@ -28,7 +32,7 @@
 #include <utility>
 #include <vector>
 
-namespace spdlog {
+SPDLOG_NAMESPACE_BEGIN
 namespace details {
 
 ///////////////////////////////////////////////////////////////////////
@@ -66,6 +70,9 @@ public:
             pad_it(remaining_pad_);
         } else if (padinfo_.truncate_) {
             long new_size = static_cast<long>(dest_.size()) + remaining_pad_;
+            if (new_size < 0) {
+                new_size = 0;
+            }
             dest_.resize(static_cast<size_t>(new_size));
         }
     }
@@ -139,7 +146,7 @@ public:
 
 static const char *ampm(const tm &t) { return t.tm_hour >= 12 ? "PM" : "AM"; }
 
-static int to12h(const tm &t) { return t.tm_hour > 12 ? t.tm_hour - 12 : t.tm_hour; }
+static int to12h(const tm &t) { return t.tm_hour % 12 == 0 ? 12 : t.tm_hour % 12; }
 
 // Abbreviated weekday name
 static std::array<const char *, 7> days{{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}};
@@ -176,7 +183,7 @@ public:
 
 // Abbreviated month
 static const std::array<const char *, 12> months{
-    {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"}};
+    {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}};
 
 template <typename ScopedPadder>
 class b_formatter final : public flag_formatter {
@@ -217,7 +224,8 @@ public:
         : flag_formatter(padinfo) {}
 
     void format(const details::log_msg &, const std::tm &tm_time, memory_buf_t &dest) override {
-        const size_t field_size = 24;
+        const size_t field_size = 18 + ScopedPadder::count_digits(tm_time.tm_mday) +
+                                  ScopedPadder::count_digits(tm_time.tm_year + 1900);
         ScopedPadder p(field_size, padinfo_, dest);
 
         fmt_helper::append_string_view(days[static_cast<size_t>(tm_time.tm_wday)], dest);
@@ -260,7 +268,7 @@ public:
         : flag_formatter(padinfo) {}
 
     void format(const details::log_msg &, const std::tm &tm_time, memory_buf_t &dest) override {
-        const size_t field_size = 10;
+        const size_t field_size = 8;
         ScopedPadder p(field_size, padinfo_, dest);
 
         fmt_helper::pad2(tm_time.tm_mon + 1, dest);
@@ -423,10 +431,10 @@ public:
         : flag_formatter(padinfo) {}
 
     void format(const details::log_msg &msg, const std::tm &, memory_buf_t &dest) override {
-        const size_t field_size = 10;
-        ScopedPadder p(field_size, padinfo_, dest);
         auto duration = msg.time.time_since_epoch();
         auto seconds = std::chrono::duration_cast<std::chrono::seconds>(duration).count();
+        const auto field_size = ScopedPadder::count_digits(seconds);
+        ScopedPadder p(field_size, padinfo_, dest);
         fmt_helper::append_int(seconds, dest);
     }
 };
@@ -503,11 +511,13 @@ public:
 };
 
 // ISO 8601 offset from UTC in timezone (+-HH:MM)
+// If SPDLOG_NO_TZ_OFFSET is defined, print "+??.??" instead.
 template <typename ScopedPadder>
 class z_formatter final : public flag_formatter {
 public:
-    explicit z_formatter(padding_info padinfo)
-        : flag_formatter(padinfo) {}
+    explicit z_formatter(padding_info padinfo, pattern_time_type time_type)
+        : flag_formatter(padinfo),
+          time_type_(time_type) {}
 
     z_formatter() = default;
     z_formatter(const z_formatter &) = delete;
@@ -516,7 +526,17 @@ public:
     void format(const details::log_msg &msg, const std::tm &tm_time, memory_buf_t &dest) override {
         const size_t field_size = 6;
         ScopedPadder p(field_size, padinfo_, dest);
-
+#ifdef SPDLOG_NO_TZ_OFFSET
+        (void)msg;
+        (void)tm_time;
+        const char *str = "+??:??";
+        dest.append(str, str + 6);
+#else
+        if (time_type_ == pattern_time_type::utc) {
+            const char *zeroes = "+00:00";
+            dest.append(zeroes, zeroes + 6);
+            return;
+        }
         auto total_minutes = get_cached_offset(msg, tm_time);
         bool is_negative = total_minutes < 0;
         if (is_negative) {
@@ -529,9 +549,11 @@ public:
         fmt_helper::pad2(total_minutes / 60, dest);  // hours
         dest.push_back(':');
         fmt_helper::pad2(total_minutes % 60, dest);  // minutes
+#endif  // SPDLOG_NO_TZ_OFFSET
     }
 
 private:
+    pattern_time_type time_type_;
     log_clock::time_point last_update_{std::chrono::seconds(0)};
     int offset_minutes_{0};
 
@@ -689,9 +711,9 @@ public:
         : flag_formatter(padinfo) {}
 
 #ifdef _MSC_VER
-    #pragma warning(push)
-    #pragma warning(disable : 4127)  // consider using 'if constexpr' instead
-#endif                               // _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4127)  // consider using 'if constexpr' instead
+#endif                           // _MSC_VER
     static const char *basename(const char *filename) {
         // if the size is 2 (1 character + null terminator) we can use the more efficient strrchr
         // the branch will be elided by optimizations
@@ -708,7 +730,7 @@ public:
         }
     }
 #ifdef _MSC_VER
-    #pragma warning(pop)
+#pragma warning(pop)
 #endif  // _MSC_VER
 
     void format(const details::log_msg &msg, const std::tm &, memory_buf_t &dest) override {
@@ -786,6 +808,7 @@ private:
 
 // Class for formatting Mapped Diagnostic Context (MDC) in log messages.
 // Example: [logger-name] [info] [mdc_key_1:mdc_value_1 mdc_key_2:mdc_value_2] some message
+#ifndef SPDLOG_NO_TLS
 template <typename ScopedPadder>
 class mdc_formatter : public flag_formatter {
 public:
@@ -793,7 +816,7 @@ public:
         : flag_formatter(padinfo) {}
 
     void format(const details::log_msg &, const std::tm &, memory_buf_t &dest) override {
-        auto &mdc_map = mdc::get_context();
+        const auto &mdc_map = mdc::get_context();
         if (mdc_map.empty()) {
             ScopedPadder p(0, padinfo_, dest);
             return;
@@ -803,11 +826,10 @@ public:
     }
 
     void format_mdc(const mdc::mdc_map_t &mdc_map, memory_buf_t &dest) {
-        auto last_element = --mdc_map.end();
+        const auto last_element = std::prev(mdc_map.end());
         for (auto it = mdc_map.begin(); it != mdc_map.end(); ++it) {
-            auto &pair = *it;
-            const auto &key = pair.first;
-            const auto &value = pair.second;
+            const auto &key = it->first;
+            const auto &value = it->second;
             size_t content_size = key.size() + value.size() + 1;  // 1 for ':'
 
             if (it != last_element) {
@@ -824,6 +846,7 @@ public:
         }
     }
 };
+#endif
 
 // Full info formatter
 // pattern: [%Y-%m-%d %H:%M:%S.%e] [%n] [%l] [%s:%#] %v
@@ -860,16 +883,20 @@ public:
             cached_datetime_.push_back(':');
 
             fmt_helper::pad2(tm_time.tm_sec, cached_datetime_);
-            cached_datetime_.push_back('.');
+            // millis placeholder, overwritten for each message
+            fmt_helper::append_string_view(".000] ", cached_datetime_);
 
             cache_timestamp_ = secs;
         }
-        dest.append(cached_datetime_.begin(), cached_datetime_.end());
 
         auto millis = fmt_helper::time_fraction<milliseconds>(msg.time);
-        fmt_helper::pad3(static_cast<uint32_t>(millis.count()), dest);
-        dest.push_back(']');
-        dest.push_back(' ');
+        auto ms = static_cast<uint32_t>(millis.count());
+        // write the millis into the cache and append it at once
+        auto *ms_digits = cached_datetime_.data() + cached_datetime_.size() - 5;
+        ms_digits[0] = static_cast<char>('0' + ms / 100);
+        ms_digits[1] = static_cast<char>('0' + ms / 10 % 10);
+        ms_digits[2] = static_cast<char>('0' + ms % 10);
+        dest.append(cached_datetime_.begin(), cached_datetime_.end());
 
         // append logger name if exists
         if (msg.logger_name.size() > 0) {
@@ -901,14 +928,19 @@ public:
             dest.push_back(' ');
         }
 
-        // add mdc if present
-        auto &mdc_map = mdc::get_context();
-        if (!mdc_map.empty()) {
-            dest.push_back('[');
-            mdc_formatter_.format_mdc(mdc_map, dest);
-            dest.push_back(']');
-            dest.push_back(' ');
+#ifndef SPDLOG_NO_TLS
+        // add mdc if present, but avoid constructing the thread local context when mdc was never
+        // used on this thread
+        if (mdc::has_context()) {
+            auto &mdc_map = mdc::get_context();
+            if (!mdc_map.empty()) {
+                dest.push_back('[');
+                mdc_formatter_.format_mdc(mdc_map, dest);
+                dest.push_back(']');
+                dest.push_back(' ');
+            }
         }
+#endif
         // fmt_helper::append_string_view(msg.msg(), dest);
         fmt_helper::append_string_view(msg.payload, dest);
     }
@@ -916,8 +948,68 @@ public:
 private:
     std::chrono::seconds cache_timestamp_{0};
     memory_buf_t cached_datetime_;
-    mdc_formatter<null_scoped_padder> mdc_formatter_{padding_info{}};
+
+#ifndef SPDLOG_NO_TLS
+    mdc_formatter<null_scoped_padder> mdc_formatter_{padding_info {}};
+#endif
 };
+
+// Coalesced per-second cache for contiguous runs of std::tm-based flags and static literals.
+class cached_datetime_formatter final : public flag_formatter {
+public:
+    explicit cached_datetime_formatter(std::vector<std::unique_ptr<flag_formatter>> children)
+        : children_(std::move(children)) {}
+
+    void format(const details::log_msg &msg, const std::tm &tm_time, memory_buf_t &dest) override {
+        const auto secs =
+            std::chrono::duration_cast<std::chrono::seconds>(msg.time.time_since_epoch());
+        if (!has_cached_ || cache_timestamp_ != secs) {
+            cached_.clear();
+            for (auto &f : children_) {
+                f->format(msg, tm_time, cached_);
+            }
+            cache_timestamp_ = secs;
+            has_cached_ = true;
+        }
+        dest.append(cached_.data(), cached_.data() + cached_.size());
+    }
+
+private:
+    std::vector<std::unique_ptr<flag_formatter>> children_;
+    std::chrono::seconds cache_timestamp_{0};
+    bool has_cached_{false};
+    memory_buf_t cached_;
+};
+
+inline bool is_per_second_time_flag(char flag) SPDLOG_NOEXCEPT {
+    switch (flag) {
+        case 'a':
+        case 'A':
+        case 'b':
+        case 'h':
+        case 'B':
+        case 'c':
+        case 'C':
+        case 'Y':
+        case 'D':
+        case 'x':
+        case 'm':
+        case 'd':
+        case 'H':
+        case 'I':
+        case 'M':
+        case 'S':
+        case 'E':
+        case 'p':
+        case 'r':
+        case 'R':
+        case 'T':
+        case 'X':
+            return true;
+        default:
+            return false;
+    }
+}
 
 }  // namespace details
 
@@ -965,7 +1057,7 @@ SPDLOG_INLINE void pattern_formatter::format(const details::log_msg &msg, memory
     if (need_localtime_) {
         const auto secs =
             std::chrono::duration_cast<std::chrono::seconds>(msg.time.time_since_epoch());
-        if (secs != last_log_secs_) {
+        if (secs != last_log_secs_ || cached_tm_.tm_mday == 0) {
             cached_tm_ = get_time_(msg);
             last_log_secs_ = secs;
         }
@@ -986,7 +1078,7 @@ SPDLOG_INLINE void pattern_formatter::set_pattern(std::string pattern) {
 
 SPDLOG_INLINE void pattern_formatter::need_localtime(bool need) { need_localtime_ = need; }
 
-SPDLOG_INLINE std::tm pattern_formatter::get_time_(const details::log_msg &msg) {
+SPDLOG_INLINE std::tm pattern_formatter::get_time_(const details::log_msg &msg) const {
     if (pattern_time_type_ == pattern_time_type::local) {
         return details::os::localtime(log_clock::to_time_t(msg.time));
     }
@@ -1140,12 +1232,11 @@ SPDLOG_INLINE void pattern_formatter::handle_flag_(char flag, details::padding_i
             formatters_.push_back(details::make_unique<details::T_formatter<Padder>>(padding));
             need_localtime_ = true;
             break;
-
         case ('z'):  // timezone
-            formatters_.push_back(details::make_unique<details::z_formatter<Padder>>(padding));
+            formatters_.push_back(
+                details::make_unique<details::z_formatter<Padder>>(padding, pattern_time_type_));
             need_localtime_ = true;
             break;
-
         case ('P'):  // pid
             formatters_.push_back(details::make_unique<details::pid_formatter<Padder>>(padding));
             break;
@@ -1211,9 +1302,11 @@ SPDLOG_INLINE void pattern_formatter::handle_flag_(char flag, details::padding_i
                     padding));
             break;
 
+#ifndef SPDLOG_NO_TLS  // mdc formatter requires TLS support
         case ('&'):
             formatters_.push_back(details::make_unique<details::mdc_formatter<Padder>>(padding));
             break;
+#endif
 
         default:  // Unknown flag appears as is
             auto unknown_flag = details::make_unique<details::aggregate_formatter>();
@@ -1287,23 +1380,42 @@ SPDLOG_INLINE details::padding_info pattern_formatter::handle_padspec_(
 }
 
 SPDLOG_INLINE void pattern_formatter::compile_pattern_(const std::string &pattern) {
+    enum class formatter_kind : uint8_t { dynamic, literal, per_second };
+
     auto end = pattern.end();
     std::unique_ptr<details::aggregate_formatter> user_chars;
+    std::vector<formatter_kind> kinds;
     formatters_.clear();
     for (auto it = pattern.begin(); it != end; ++it) {
         if (*it == '%') {
             if (user_chars)  // append user chars found so far
             {
                 formatters_.push_back(std::move(user_chars));
+                kinds.push_back(formatter_kind::literal);
             }
 
             auto padding = handle_padspec_(++it, end);
 
             if (it != end) {
+                const char flag = *it;
+                const size_t before = formatters_.size();
                 if (padding.enabled()) {
-                    handle_flag_<details::scoped_padder>(*it, padding);
+                    handle_flag_<details::scoped_padder>(flag, padding);
                 } else {
-                    handle_flag_<details::null_scoped_padder>(*it, padding);
+                    handle_flag_<details::null_scoped_padder>(flag, padding);
+                }
+                const size_t added = formatters_.size() - before;
+                const bool is_custom = custom_handlers_.find(flag) != custom_handlers_.end();
+                formatter_kind kind = formatter_kind::dynamic;
+                if (!is_custom && !padding.truncate_ && added == 1) {
+                    if (details::is_per_second_time_flag(flag)) {
+                        kind = formatter_kind::per_second;
+                    } else if (flag == '%') {
+                        kind = formatter_kind::literal;
+                    }
+                }
+                for (size_t i = 0; i < added; ++i) {
+                    kinds.push_back(kind);
                 }
             } else {
                 break;
@@ -1319,6 +1431,43 @@ SPDLOG_INLINE void pattern_formatter::compile_pattern_(const std::string &patter
     if (user_chars)  // append raw chars found so far
     {
         formatters_.push_back(std::move(user_chars));
+        kinds.push_back(formatter_kind::literal);
     }
+
+    // Coalesce contiguous runs of per-second time flags and adjacent literals
+    // into a single cached_datetime_formatter so repeated logs within the same
+    // second replay the formatted timestamp prefix in one buffer append.
+    std::vector<std::unique_ptr<details::flag_formatter>> coalesced;
+    coalesced.reserve(formatters_.size());
+    size_t i = 0;
+    while (i < formatters_.size()) {
+        if (kinds[i] == formatter_kind::dynamic) {
+            coalesced.push_back(std::move(formatters_[i]));
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        bool has_time_flag = false;
+        while (j < formatters_.size() && kinds[j] != formatter_kind::dynamic) {
+            if (kinds[j] == formatter_kind::per_second) {
+                has_time_flag = true;
+            }
+            ++j;
+        }
+        if (has_time_flag) {
+            std::vector<std::unique_ptr<details::flag_formatter>> run;
+            run.reserve(j - i);
+            for (size_t k = i; k < j; ++k) {
+                run.push_back(std::move(formatters_[k]));
+            }
+            coalesced.push_back(details::make_unique<details::cached_datetime_formatter>(std::move(run)));
+        } else {
+            for (size_t k = i; k < j; ++k) {
+                coalesced.push_back(std::move(formatters_[k]));
+            }
+        }
+        i = j;
+    }
+    formatters_ = std::move(coalesced);
 }
-}  // namespace spdlog
+SPDLOG_NAMESPACE_END
